@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 REDIRECT_URI = "http://localhost:1/"
 FLOW_TTL = 600  # seconds a /connect link stays usable
+MAX_CLIENT_SECRET_BYTES = 16 * 1024
+CLIENT_FIELDS = ("client_id", "client_secret", "auth_uri", "token_uri")
 
 
 class AuthRequired(Exception):
@@ -56,6 +58,26 @@ def parse_pasted_response(text: str) -> tuple[str | None, str | None, str | None
         return values[0] if values else None
 
     return first("code"), first("state"), first("error")
+
+
+def validate_client_config(config: object) -> str:
+    """Check a parsed client_secret.json is a Desktop-app OAuth client. Returns the client ID."""
+    if not isinstance(config, dict):
+        raise AuthFlowError("That file isn't a Google `client_secret.json`.")
+    if "installed" not in config:
+        if "web" in config:
+            raise AuthFlowError(
+                "That's a *Web application* client. In Google Cloud Console, create an OAuth client "
+                "of type **Desktop app** and upload its JSON instead."
+            )
+        raise AuthFlowError("That file isn't a Google `client_secret.json` (no `installed` section).")
+    installed = config["installed"]
+    missing = [f for f in CLIENT_FIELDS if not isinstance(installed, dict) or not installed.get(f)]
+    if missing:
+        raise AuthFlowError(f"`client_secret.json` is missing: {', '.join(missing)}.")
+    if not str(installed["client_id"]).endswith(".apps.googleusercontent.com"):
+        raise AuthFlowError("The client ID in that file doesn't look like a Google OAuth client ID.")
+    return str(installed["client_id"])
 
 
 class AuthManager:
@@ -110,23 +132,43 @@ class AuthManager:
 
     # ----- /connect flow -----------------------------------------------------------
 
+    def has_client_secret(self) -> bool:
+        return os.path.exists(self.client_secret_path)
+
+    def save_client_secret(self, raw: bytes) -> str:
+        """Validate an uploaded client_secret.json and save it. Returns its client ID. Blocking.
+
+        The saved Gmail sign-in (token.json) carries its own copy of the client details, so
+        replacing this file doesn't disconnect Gmail; it's used for the next sign-in.
+        """
+        if len(raw) > MAX_CLIENT_SECRET_BYTES:
+            raise AuthFlowError("That file is too big to be a `client_secret.json` (they're under 1 KB).")
+        try:
+            client_config = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError):
+            raise AuthFlowError("That file isn't valid JSON. Upload the `client_secret.json` downloaded from Google Cloud.")
+        client_id = validate_client_config(client_config)
+        storage.write_json(self.client_secret_path, {"installed": client_config["installed"]})
+        self._flows.clear()  # links made with the old client would no longer work
+        log.info("Saved new client_secret.json (client %s)", client_id)
+        return client_id
+
     def start_flow(self, user_id: int) -> str:
         """Start a sign-in for ``user_id`` and return the Google URL to open. Blocking."""
-        if not os.path.exists(self.client_secret_path):
+        if not self.has_client_secret():
             raise AuthFlowError(
-                "`client_secret.json` isn't in the bot's data folder. Download it from Google Cloud "
-                "Console (OAuth client of type *Desktop app*) and put it next to the other data files."
+                "The bot doesn't have a Google client file yet. Run `/connect` again and attach the "
+                "`client_secret.json` you downloaded from Google Cloud (OAuth client of type *Desktop app*) "
+                "in the **client_secret** option."
             )
         try:
             with open(self.client_secret_path, encoding="utf-8") as f:
                 client_config = json.load(f)
         except (OSError, ValueError) as e:
-            raise AuthFlowError(f"`client_secret.json` couldn't be read: {e}") from e
-        if "installed" not in client_config:
             raise AuthFlowError(
-                "`client_secret.json` is not for a *Desktop app* OAuth client. Create a Desktop app "
-                "client in Google Cloud Console and download its JSON instead."
-            )
+                f"The saved `client_secret.json` couldn't be read ({e}). Run `/connect` and attach it again."
+            ) from e
+        validate_client_config(client_config)
 
         flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=REDIRECT_URI)
         url, state = flow.authorization_url(access_type="offline", prompt="consent")

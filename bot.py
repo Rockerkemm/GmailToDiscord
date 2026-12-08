@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 
 from alerts import Alerter
-from auth import FLOW_TTL, AuthFlowError, AuthManager
+from auth import FLOW_TTL, MAX_CLIENT_SECRET_BYTES, AuthFlowError, AuthManager
 from config import Config, ConfigError, load_config
 from gmail_watcher import GmailWatcher
 
@@ -48,7 +48,7 @@ class PasteModal(discord.ui.Modal, title="Finish connecting Gmail"):
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
         try:
-            email = await self.bot.watcher.handle_connected()
+            email = await self.bot.watcher.handle_connected(actor=interaction.user.mention)
         except Exception as e:
             log.exception("Signed in, but reading the mailbox failed")
             await interaction.followup.send(
@@ -63,16 +63,17 @@ class PasteModal(discord.ui.Modal, title="Finish connecting Gmail"):
 
 
 class ConnectView(discord.ui.View):
-    def __init__(self, bot: "GmailBot", url: str):
+    def __init__(self, bot: "GmailBot", url: str, user_id: int):
         super().__init__(timeout=FLOW_TTL)
         self.bot = bot
+        self.user_id = user_id
         if len(url) <= 512:  # Discord's limit for link buttons; the embed link always works
             self.add_item(discord.ui.Button(label="Sign in with Google", style=discord.ButtonStyle.link, url=url, row=0))
 
     @discord.ui.button(label="Paste result", style=discord.ButtonStyle.primary, emoji="📋", row=0)
     async def paste(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if interaction.user.id != self.bot.cfg.owner_id:
-            await interaction.response.send_message("Only the bot owner can do this.", ephemeral=True)
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Only the person who ran /connect can do this.", ephemeral=True)
             return
         await interaction.response.send_modal(PasteModal(self.bot))
 
@@ -127,22 +128,49 @@ class GmailBot(discord.Client):
         asyncio.ensure_future(self.close())
 
     def _connect_command(self) -> app_commands.Command:
+        # Only members with Manage Server (or Administrator) can see and use /connect. Discord enforces
+        # this itself, and server admins can grant it to other roles under
+        # Server Settings > Integrations > (this bot) > /connect.
         @app_commands.command(name="connect", description="Sign the bot in to Gmail (or sign in again)")
-        async def connect(interaction: discord.Interaction) -> None:
-            if interaction.user.id != self.cfg.owner_id:
-                await interaction.response.send_message("Only the bot owner can connect Gmail.", ephemeral=True)
-                return
+        @app_commands.default_permissions(manage_guild=True)
+        @app_commands.guild_only()
+        @app_commands.describe(
+            client_secret="The client_secret.json from Google Cloud. Needed the first time, or to replace it."
+        )
+        async def connect(interaction: discord.Interaction, client_secret: discord.Attachment | None = None) -> None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            user = interaction.user
+            note = ""
+            if client_secret is not None:
+                try:
+                    if client_secret.size > MAX_CLIENT_SECRET_BYTES:
+                        raise AuthFlowError("That file is too big to be a `client_secret.json` (they're under 1 KB).")
+                    raw = await client_secret.read()
+                    client_id = await asyncio.to_thread(self.auth.save_client_secret, raw)
+                except AuthFlowError as e:
+                    await interaction.followup.send(f"❌ {e}", ephemeral=True)
+                    return
+                except discord.HTTPException as e:
+                    await interaction.followup.send(f"❌ Couldn't download the attachment: {e}", ephemeral=True)
+                    return
+                log.info("client_secret.json replaced by %s (%s)", user, user.id)
+                await self.alerts.notice(
+                    "🔑 Google client file updated",
+                    f"{user.mention} uploaded a new `client_secret.json` (client `{client_id.split('-')[0]}…`).",
+                )
+                note = "✅ Client file saved.\n\n"
             try:
-                url = await asyncio.to_thread(self.auth.start_flow, interaction.user.id)
+                url = await asyncio.to_thread(self.auth.start_flow, user.id)
             except AuthFlowError as e:
-                await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+                await interaction.followup.send(f"{note}❌ {e}", ephemeral=True)
                 return
             embed = discord.Embed(
                 title="🔑 Connect Gmail",
-                description=f"**[Sign in with Google]({url})**\n\n{INSTRUCTIONS}",
+                description=f"{note}**[Sign in with Google]({url})**\n\n{INSTRUCTIONS}",
                 color=0x3498DB,
             )
-            await interaction.response.send_message(embed=embed, view=ConnectView(self, url), ephemeral=True)
+            log.info("/connect started by %s (%s)", user, user.id)
+            await interaction.followup.send(embed=embed, view=ConnectView(self, url, user.id), ephemeral=True)
 
         return connect
 

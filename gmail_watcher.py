@@ -444,8 +444,11 @@ class GmailWatcher:
             f"{type(error).__name__}: {error}\n{len(self.pending.items)} email(s) waiting; they'll be posted once it works again.",
         )
 
-    async def handle_connected(self) -> str:
-        """Call after /connect: pick up the new token and return the connected address."""
+    async def handle_connected(self, actor: str | None = None) -> str:
+        """Call after /connect: pick up the new token and return the connected address.
+
+        ``actor`` (e.g. a Discord mention) is named in the channel notice so changes are visible.
+        """
         async with self._lock:
             creds = await asyncio.to_thread(self._auth.get_credentials)
             service = await asyncio.to_thread(self._service_factory, creds)
@@ -465,6 +468,8 @@ class GmailWatcher:
                 title, text = "🔗 Gmail reconnected", f"Signed in again as **{email}**."
             else:
                 title, text = "🔗 Gmail account switched", f"Now posting emails for **{email}** (was {previous})."
+            if actor:
+                text += f"\nConnected by {actor}."
             await self._alerts.notice(title, text)
         self.wake()
         return email

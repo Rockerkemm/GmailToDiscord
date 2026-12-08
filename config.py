@@ -13,7 +13,6 @@ class ConfigError(Exception):
 class Config:
     bot_token: str
     channel_id: int
-    owner_id: int
     data_dir: str = "data"
     check_interval: int = 10
     log_level: str = "INFO"
@@ -61,7 +60,6 @@ def load_config(env: Mapping[str, str] = os.environ) -> Config:
         errors.append("DISCORD_BOT_TOKEN is not set")
 
     channel_id = _int(env, "DISCORD_CHANNEL_ID", errors)
-    owner_id = _int(env, "DISCORD_OWNER_ID", errors)
     check_interval = _int(env, "CHECK_INTERVAL", errors, default=10)
     if check_interval < 5:
         errors.append("CHECK_INTERVAL must be at least 5 seconds")
@@ -76,7 +74,6 @@ def load_config(env: Mapping[str, str] = os.environ) -> Config:
     return Config(
         bot_token=token,
         channel_id=channel_id,
-        owner_id=owner_id,
         data_dir=env.get("DATA_DIR", "data").strip() or "data",
         check_interval=check_interval,
         log_level=log_level,
