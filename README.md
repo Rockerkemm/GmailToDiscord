@@ -2,32 +2,35 @@
 
 A Discord bot that posts a message in a channel whenever an email arrives in or is sent from a Gmail account.
 
-- **No open ports.** The bot only makes outgoing connections.
-- **Sign in from Discord.** Run `/connect` and the bot walks you through Google sign-in privately. You don't need to generate or copy token files.
-- **Quiet when things break.** An outage produces one alert and one "recovered" summary, not hundreds of messages.
-- **Read-only.** It only asks for `gmail.readonly` access.
+- Sign in to Gmail from Discord with the `/connect` command.
+- Read-only Gmail access (`gmail.readonly`).
+- No open ports needed: the bot only makes outgoing connections.
+
+## Requirements
+
+- Docker with Docker Compose
+- A Google account
+- A Discord server where you can add bots
 
 ## Setup
 
-You need Docker with Docker Compose, a Google account and a Discord server where you can add bots.
+### 1. Google Cloud
 
-### 1. Google Cloud (once)
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project or pick an existing one.
+2. Go to **APIs & Services → Library** and enable the **Gmail API**.
+3. Go to **APIs & Services → OAuth consent screen**. Set it up as *External* and add your Gmail address as a test user.
+4. Set the publishing status to **In production**. While an app is in *Testing*, Google ends its sign-ins after 7 days. Personal use doesn't need Google's verification; you can click through the "unverified app" warning when signing in (*Advanced → Go to …*).
+5. Go to **APIs & Services → Credentials → Create credentials → OAuth client ID** and choose **Desktop app**. Download the JSON file and rename it to `client_secret.json`.
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), create a project (or pick an existing one).
-2. **APIs & Services → Library**: enable the **Gmail API**.
-3. **APIs & Services → OAuth consent screen**: set it up as *External* and add your Gmail address as a test user.
-4. **Publish the app** (Publishing status → *In production*). **Don't skip this.** While an app is in *Testing*, Google expires its sign-ins after 7 days and the bot stops working every week. For personal use you don't need Google's verification: when you sign in you'll see an "unverified app" warning, which you can click through (*Advanced → Go to …*).
-5. **APIs & Services → Credentials → Create credentials → OAuth client ID**. Choose **Desktop app**, then download the JSON file and rename it to `client_secret.json`.
-
-### 2. Discord bot (once)
+### 2. Discord bot
 
 1. In the [Discord Developer Portal](https://discord.com/developers/applications), click **New Application** and give it a name.
-2. On the **Bot** page, click **Reset Token** and copy the token. Keep it secret: anyone with it controls the bot.
+2. On the **Bot** page, click **Reset Token** and copy the token. Keep it secret.
 3. On the **OAuth2 → URL Generator** page:
-   1. Tick the `bot` and `applications.commands` scopes.
-   2. Tick the bot permissions *View Channels*, *Send Messages* and *Embed Links*.
+   1. Select the `bot` and `applications.commands` scopes.
+   2. Select the bot permissions *View Channels*, *Send Messages* and *Embed Links*.
    3. Open the generated URL and add the bot to your server.
-4. In Discord, open **User Settings → Advanced** and turn on **Developer Mode**. Then right-click the channel to get its **Channel ID**, and right-click your own name to get your **User ID**.
+4. In Discord, open **User Settings → Advanced** and turn on **Developer Mode**. Right-click the notification channel and choose **Copy Channel ID**. Then right-click your own name and choose **Copy User ID**.
 
 ### 3. Server
 
@@ -39,72 +42,88 @@ wget -O .env https://raw.githubusercontent.com/Rockerkemm/GmailToDiscord/main/.e
 ```
 
 1. Fill in `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID` and `DISCORD_OWNER_ID` in `.env`.
-2. Copy `client_secret.json` into the `data/` folder.
+2. Copy `client_secret.json` into the `data` folder.
 3. Start the bot:
 
 ```bash
 docker compose up -d
-docker compose logs -f
 ```
 
 The bot runs as user ID 1000. If the logs say the data folder isn't writable, run `sudo chown -R 1000:1000 data`.
 
 ### 4. Connect Gmail
 
-The channel shows **"Gmail needs authorising"**. Then:
+Once the bot is running, it posts "Gmail needs authorising" in the channel.
 
-1. Type `/connect` in Discord. Only you can run it, and only you can see the reply.
+1. Type `/connect` in Discord. Only the owner can run it, and only they can see the reply.
 2. Click **Sign in with Google** and approve access.
-3. Your browser lands on a page that **doesn't load** (`http://localhost:1/?...`). That's expected.
+3. The browser opens a page that doesn't load (`http://localhost:1/?...`). This is expected.
 4. Copy the whole address from the address bar.
 5. Click **Paste result**, paste the address and submit.
 
-You'll get **"Gmail connected as you@gmail.com"**. From then on, new emails appear in the channel. Run `/connect` again whenever you want to sign in again or switch accounts.
+The bot replies "Gmail connected as you@gmail.com". New emails then appear in the channel.
 
-## Behaviour
+Run `/connect` again at any time to sign in again or switch to a different Gmail account. The link from `/connect` expires after 10 minutes.
 
-- **Only new mail is posted.** On first start, the bot records the mailbox's current position and posts nothing that already exists.
-- **Skipped:** drafts, scheduled messages, spam and trash.
-- **If Discord is unreachable,** emails wait in `data/pending.json` and are posted in order once it's back. If more than 10 are waiting, they're posted as **one summary message** ("30 emails arrived while the bot couldn't post") listing up to 25 of them, not as separate messages.
-- **Errors are combined** so an outage doesn't flood the channel:
-  - Problems that start together, such as the network dropping and Discord becoming unreachable, are reported in **one alert message**. It's posted once a problem has lasted about a minute; sign-in problems are reported straight away.
-  - Repeats aren't posted. While a problem continues, there's at most one combined "still failing" reminder an hour.
-  - When things work again, **one Recovered message** covers everything that cleared, including how many errors were suppressed.
-  - Checks slow down to once every 5 minutes during an outage. Gmail requests time out after 30 seconds, so a dropped connection can't freeze the bot.
-- **Gmail rejecting the sign-in or the permission** (HTTP 401, or missing Gmail access) is reported as "Gmail needs authorising — run /connect".
-- **After a successful `/connect`**, the channel shows "Gmail connected", "Gmail reconnected" or "Gmail account switched".
-- **If the bot was off for more than about a week,** Gmail no longer has the history needed to catch up. The bot posts a notice and carries on from the current mail.
+## How it works
 
-## Configuration (`.env`)
+### Notifications
+
+- The bot checks Gmail for new messages every 10 seconds and posts each one with its sender or recipient, subject and time.
+- Only mail that arrives after the first connection is posted. Existing mail is never posted.
+- Drafts, scheduled messages, spam and trash are skipped.
+- If Discord can't be reached, emails are kept and posted in order once it's back. If more than 10 are waiting, they're posted as one summary message listing up to 25 of them.
+
+### Alerts
+
+Problems are reported in the same channel, kept to a minimum:
+
+- A problem is reported once it has lasted about a minute. Sign-in problems are reported straight away.
+- Problems that start together are reported in a single message.
+- Repeats aren't posted. While a problem continues, there's at most one reminder an hour.
+- When things work again, a single "Recovered" message lists what cleared and how many errors were suppressed.
+- During an outage the bot checks less often, up to once every 5 minutes, then returns to normal.
+
+### Messages you may see
+
+| Message | Meaning |
+| --- | --- |
+| Gmail needs authorising | No sign-in yet, or Google rejected it. Run `/connect`. |
+| Gmail connected / reconnected / account switched | A `/connect` succeeded. |
+| Can't reach Gmail | Network problem between the server and Google. |
+| Gmail API error / rate limit | Google returned an error; the bot keeps retrying. |
+| Can't post to Discord | Emails are being kept until Discord works again. |
+| Gmail position reset | The bot was offline for more than about a week, so mail from that time wasn't posted. |
+| Email notification dropped | Discord rejected a single notification. |
+
+## Configuration
+
+Settings go in `.env`:
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `DISCORD_BOT_TOKEN` | yes | Bot token from the Developer Portal |
-| `DISCORD_CHANNEL_ID` | yes | Channel for notifications and alerts |
-| `DISCORD_OWNER_ID` | yes | The only user allowed to run `/connect` |
-| `CHECK_INTERVAL` | no | Seconds between Gmail checks (default 10) |
-| `LOG_LEVEL` | no | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
+| `DISCORD_BOT_TOKEN` | Yes | Bot token from the Developer Portal |
+| `DISCORD_CHANNEL_ID` | Yes | Channel for notifications and alerts |
+| `DISCORD_OWNER_ID` | Yes | The only user allowed to run `/connect` |
+| `CHECK_INTERVAL` | No | Seconds between Gmail checks (default `10`) |
+| `LOG_LEVEL` | No | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
 
-## Files in `data/`
+## Data folder
 
-| File | What it is |
+Everything the bot stores is in `data/`:
+
+| File | Contents |
 | --- | --- |
-| `client_secret.json` | Your Google OAuth client (you provide this) |
+| `client_secret.json` | Google OAuth client (you provide this) |
 | `token.json` | Gmail sign-in, created by `/connect`. Keep it private. |
-| `state.json` | Where in the mailbox the bot is up to |
+| `state.json` | The bot's position in the mailbox |
 | `pending.json` | Emails waiting to be posted |
 | `alerts.json` | Problems that are still open |
 
-## Upgrading from the webhook version
-
-1. Replace `docker-compose.yml` with the new one and create `.env` as described above. The bot needs a bot token now; `DISCORD_WEBHOOK_URL` is no longer used.
-2. Copy `client_secret.json` into `data/`. You can also move your existing `token.json` into `data/` and skip `/connect`.
-3. The old `last_processed.json` and `error_queue.json` aren't used and can be deleted.
-4. The old container ran as root, so fix the folder's ownership with `sudo chown -R 1000:1000 data`.
-
-## Development
+## Useful commands
 
 ```bash
-pip install -r requirements-dev.txt
-pytest
+docker compose logs -f     # follow the logs
+docker compose restart     # restart the bot
+docker compose pull && docker compose up -d   # update to the latest image
 ```
