@@ -1,149 +1,110 @@
-# Gmail to Discord Webhook - OAuth 2.0 Setup Guide
+# Gmail to Discord
 
-This application monitors Gmail for new emails and sends notifications to Discord via webhooks. It uses OAuth 2.0 authentication and is designed for headless server deployment.
+A Discord bot that posts a message in a channel whenever an email arrives in or is sent from a Gmail account.
 
-## Prerequisites
+- **No open ports.** The bot only makes outgoing connections.
+- **Sign in from Discord.** Run `/connect` and the bot walks you through Google sign-in privately. You don't need to generate or copy token files.
+- **Quiet when things break.** An outage produces one alert and one "recovered" summary, not hundreds of messages.
+- **Read-only.** It only asks for `gmail.readonly` access.
 
-- Docker and Docker Compose installed
-- Google Cloud Platform account
-- Discord server with webhook permissions
-- Gmail account (personal or Google Workspace)
-- Local machine with browser (for initial OAuth setup)
+## Setup
 
-## Setup Guide
+You need Docker with Docker Compose, a Google account and a Discord server where you can add bots.
 
-### 1. Google Cloud Console Setup
+### 1. Google Cloud (once)
 
-**Create a Google Cloud Project**
-- Go to [Google Cloud Console](https://console.cloud.google.com/)
-- Create a new project or select existing one
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project (or pick an existing one).
+2. **APIs & Services → Library**: enable the **Gmail API**.
+3. **APIs & Services → OAuth consent screen**: set it up as *External* and add your Gmail address as a test user.
+4. **Publish the app** (Publishing status → *In production*). **Don't skip this.** While an app is in *Testing*, Google expires its sign-ins after 7 days and the bot stops working every week. For personal use you don't need Google's verification: when you sign in you'll see an "unverified app" warning, which you can click through (*Advanced → Go to …*).
+5. **APIs & Services → Credentials → Create credentials → OAuth client ID**. Choose **Desktop app**, then download the JSON file and rename it to `client_secret.json`.
 
-**Enable Gmail API**
-- Navigate to "APIs & Services" > "Library"
-- Search for "Gmail API"
-- Click "Enable"
+### 2. Discord bot (once)
 
-**Create OAuth 2.0 Credentials**
-- Go to "APIs & Services" > "Credentials"
-- Click "+ CREATE CREDENTIALS" > "OAuth client ID"
-- Choose "Desktop application"
-- Click "Create"
-- Download the JSON file and rename it to `client_secret.json`
+1. In the [Discord Developer Portal](https://discord.com/developers/applications), click **New Application** and give it a name.
+2. On the **Bot** page, click **Reset Token** and copy the token. Keep it secret: anyone with it controls the bot.
+3. On the **OAuth2 → URL Generator** page:
+   1. Tick the `bot` and `applications.commands` scopes.
+   2. Tick the bot permissions *View Channels*, *Send Messages* and *Embed Links*.
+   3. Open the generated URL and add the bot to your server.
+4. In Discord, open **User Settings → Advanced** and turn on **Developer Mode**. Then right-click the channel to get its **Channel ID**, and right-click your own name to get your **User ID**.
 
-### 2. Discord Webhook Setup
+### 3. Server
 
-**Create Discord Webhook**
-- Go to your Discord server
-- Right-click on the channel where you want notifications
-- Select "Edit Channel" > "Integrations" > "Webhooks"
-- Click "New Webhook"
-- Copy the webhook URL
-
-### 3. OAuth Token Generation
-
-The OAuth token must be generated on a local machine with a browser before deploying to your server.
-
-**On your local machine:**
-
-1. Download [`generate_token.py`](generate_token.py) and place your [`client_secret.json`](client_secret.json) in the same directory
-2. Install Python dependencies:
-   ```bash
-   pip install google-auth google-auth-oauthlib google-api-python-client
-   ```
-3. Run the token generator:
-   ```bash
-   python generate_token.py
-   ```
-4. Follow the authentication flow in your browser
-5. Copy the generated `token.json` to your server
-
-### 4. Server Configuration
-
-**Download docker-compose.yml**
 ```bash
-# Create project directory
-mkdir GmailToDiscord
-cd GmailToDiscord
-
-# Download the docker-compose.yml file directly
+mkdir GmailToDiscord && cd GmailToDiscord
+mkdir data
 wget https://raw.githubusercontent.com/Rockerkemm/GmailToDiscord/main/docker-compose.yml
+wget -O .env https://raw.githubusercontent.com/Rockerkemm/GmailToDiscord/main/.env.example
 ```
 
-**Configure the Docker Compose file:**
-Edit the [`docker-compose.yml`](docker-compose.yml) file and update DISCORD_WEBHOOK_URL:
+1. Fill in `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID` and `DISCORD_OWNER_ID` in `.env`.
+2. Copy `client_secret.json` into the `data/` folder.
+3. Start the bot:
 
-```yaml
-services:
-  gmail-webhook:
-    image: ghcr.io/rockerkemm/gmailtodiscord:latest
-    container_name: gmail-to-discord
-    restart: unless-stopped
-    volumes:
-      # Mount data folder and token.json
-      - ./data:/app/data
-      - ./token.json:/app/token.json
-    environment:
-      # Discord webhook URL - REPLACE WITH YOUR WEBHOOK URL
-      DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/YOUR_WEBHOOK_URL_HERE"
-      
-      # OAuth 2.0 configuration
-      TOKEN_FILE: "token.json"
-
-    stdin_open: true
-    tty: true
-```
-
-**Copy token.json to the project directory:**
 ```bash
-scp token.json username@to_host:/pathToDirectory/
+docker compose up -d
+docker compose logs -f
 ```
 
-### 5. Docker Deployment
+The bot runs as user ID 1000. If the logs say the data folder isn't writable, run `sudo chown -R 1000:1000 data`.
 
-The [`docker-compose.yml`](docker-compose.yml) file is configured to automatically pull the latest Docker image from GitHub Container Registry.
+### 4. Connect Gmail
 
-**Start the container:**
+The channel shows **"Gmail needs authorising"**. Then:
+
+1. Type `/connect` in Discord. Only you can run it, and only you can see the reply.
+2. Click **Sign in with Google** and approve access.
+3. Your browser lands on a page that **doesn't load** (`http://localhost:1/?...`). That's expected.
+4. Copy the whole address from the address bar.
+5. Click **Paste result**, paste the address and submit.
+
+You'll get **"Gmail connected as you@gmail.com"**. From then on, new emails appear in the channel. Run `/connect` again whenever you want to sign in again or switch accounts.
+
+## Behaviour
+
+- **Only new mail is posted.** On first start, the bot records the mailbox's current position and posts nothing that already exists.
+- **Skipped:** drafts, scheduled messages, spam and trash.
+- **If Discord is unreachable,** emails wait in `data/pending.json` and are posted in order once it's back. If more than 10 are waiting, they're posted as **one summary message** ("30 emails arrived while the bot couldn't post") listing up to 25 of them, not as separate messages.
+- **Errors are combined** so an outage doesn't flood the channel:
+  - Problems that start together, such as the network dropping and Discord becoming unreachable, are reported in **one alert message**. It's posted once a problem has lasted about a minute; sign-in problems are reported straight away.
+  - Repeats aren't posted. While a problem continues, there's at most one combined "still failing" reminder an hour.
+  - When things work again, **one Recovered message** covers everything that cleared, including how many errors were suppressed.
+  - Checks slow down to once every 5 minutes during an outage. Gmail requests time out after 30 seconds, so a dropped connection can't freeze the bot.
+- **Gmail rejecting the sign-in or the permission** (HTTP 401, or missing Gmail access) is reported as "Gmail needs authorising — run /connect".
+- **After a successful `/connect`**, the channel shows "Gmail connected", "Gmail reconnected" or "Gmail account switched".
+- **If the bot was off for more than about a week,** Gmail no longer has the history needed to catch up. The bot posts a notice and carries on from the current mail.
+
+## Configuration (`.env`)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `DISCORD_BOT_TOKEN` | yes | Bot token from the Developer Portal |
+| `DISCORD_CHANNEL_ID` | yes | Channel for notifications and alerts |
+| `DISCORD_OWNER_ID` | yes | The only user allowed to run `/connect` |
+| `CHECK_INTERVAL` | no | Seconds between Gmail checks (default 10) |
+| `LOG_LEVEL` | no | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
+
+## Files in `data/`
+
+| File | What it is |
+| --- | --- |
+| `client_secret.json` | Your Google OAuth client (you provide this) |
+| `token.json` | Gmail sign-in, created by `/connect`. Keep it private. |
+| `state.json` | Where in the mailbox the bot is up to |
+| `pending.json` | Emails waiting to be posted |
+| `alerts.json` | Problems that are still open |
+
+## Upgrading from the webhook version
+
+1. Replace `docker-compose.yml` with the new one and create `.env` as described above. The bot needs a bot token now; `DISCORD_WEBHOOK_URL` is no longer used.
+2. Copy `client_secret.json` into `data/`. You can also move your existing `token.json` into `data/` and skip `/connect`.
+3. The old `last_processed.json` and `error_queue.json` aren't used and can be deleted.
+4. The old container ran as root, so fix the folder's ownership with `sudo chown -R 1000:1000 data`.
+
+## Development
+
 ```bash
-docker-compose up -d
+pip install -r requirements-dev.txt
+pytest
 ```
-
-**Check status:**
-```bash
-docker-compose ps
-```
-
-**View logs:**
-```bash
-docker-compose logs -f gmail-webhook
-```
-
-**Expected output:**
-```
-Starting Gmail to Discord webhook with OAuth 2.0...
-Loaded existing OAuth credentials
-OAuth 2.0 authentication successful
-First time running! Will process the most recent email.
-Starting continuous monitoring (checking every 10 seconds)
-```
-
-### Gmail API Scopes
-
-The application uses minimal required permissions:
-- `https://www.googleapis.com/auth/gmail.readonly` - Read-only access to Gmail
-
-### Message Filtering
-
-The application automatically filters out:
-- Draft messages (`DRAFT` label)
-- Scheduled messages (`SCHEDULED` label)
-
-## Docker Image
-
-The application is distributed as a Docker image hosted on GitHub Container Registry:
-- **Latest stable**: `ghcr.io/rockerkemm/gmailtodiscord:latest`
-
-### Token Generation Scripts
-
-
-The project includes [`generate_token.py`](generate_token.py) for generating OAuth tokens. Run this script on a local machine with browser access before deploying to your server.
-

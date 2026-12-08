@@ -1,5 +1,14 @@
+# Secrets
 .env
-!.env.example
 token.json
-last_processed.json
 client_secret.json
+
+# Runtime data (tokens, state, queues)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/

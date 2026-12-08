@@ -1,27 +1,20 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-# Set working directory
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DATA_DIR=/app/data
+
 WORKDIR /app
 
-# Install system dependencies for GUI applications (needed for OAuth browser flow)
-RUN apt-get update && apt-get install -y \
-    gcc \
-    xvfb \
-    x11-utils \
-    && rm -rf /var/lib/apt/lists/*
+# Run as an unprivileged user (uid 1000 matches the first user on most Linux hosts)
+RUN useradd --create-home --uid 1000 bot
 
-# Copy requirements first (for better caching)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application files
-COPY gmail_webhook.py .
+COPY *.py ./
+RUN mkdir -p /app/data && chown bot:bot /app/data
 
-# Create directories for persistent data
-RUN mkdir -p /app/data
+USER bot
 
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-
-# Run the application
-CMD ["python", "gmail_webhook.py"]
+CMD ["python", "bot.py"]
