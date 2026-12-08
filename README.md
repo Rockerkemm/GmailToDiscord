@@ -2,10 +2,6 @@
 
 A Discord bot that posts a message in a channel whenever an email arrives in or is sent from a Gmail account.
 
-- Sign in to Gmail from Discord with the `/connect` command.
-- Read-only Gmail access (`gmail.readonly`).
-- No open ports needed: the bot only makes outgoing connections.
-
 ## Requirements
 
 - Docker with Docker Compose
