@@ -1,17 +1,15 @@
 services:
-  gmail-webhook:
+  gmail-to-discord:
     image: ghcr.io/rockerkemm/gmailtodiscord:latest
     container_name: gmail-to-discord
     restart: unless-stopped
+    # Bot token, channel and owner IDs (copy .env.example to .env and fill it in)
+    env_file: .env
     volumes:
-      # Mount data folder and token.json to working directory where app expects it
+      # client_secret.json, token.json and the bot's state all live here
       - ./data:/app/data
-      - ./token.json:/app/token.json
-    environment:
-      # Discord webhook URL
-      DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/your-webhook-url"
-      # Set token file path to mounted location
-      TOKEN_FILE: "/app/token.json"
-    stdin_open: true
-    tty: true
-
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
