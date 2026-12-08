@@ -1,8 +1,8 @@
 """Gmail OAuth: loading and refreshing the saved token, and the /connect sign-in flow.
 
-The sign-in flow needs no open ports. Google redirects the browser to http://localhost:1/,
-where nothing is listening. The page fails to load, but the address bar holds the
-authorisation code, and the user pastes that address back into Discord.
+The sign-in flow needs no open ports. Google redirects the browser to REDIRECT_URI, a
+localhost port where nothing is listening. The page fails to load, but the address bar
+holds the authorisation code, and the user pastes that address back into Discord.
 """
 
 import json
@@ -13,6 +13,7 @@ import time
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
+import requests
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -23,14 +24,16 @@ import storage
 log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
-REDIRECT_URI = "http://localhost:1/"
+# Any localhost port works for Desktop-app clients. Avoid ports browsers block (e.g. 1, 21, 25).
+REDIRECT_URI = "http://localhost:47615/"
+REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 FLOW_TTL = 600  # seconds a /connect link stays usable
 MAX_CLIENT_SECRET_BYTES = 16 * 1024
 CLIENT_FIELDS = ("client_id", "client_secret", "auth_uri", "token_uri")
 
 
 class AuthRequired(Exception):
-    """No usable Gmail token: the owner needs to run /connect."""
+    """No usable Gmail token: someone with Manage Server needs to run /connect."""
 
 
 class AuthFlowError(Exception):
@@ -88,6 +91,7 @@ class AuthManager:
         self._lock = threading.Lock()
         self._creds: Credentials | None = None
         self._flows: dict[int, tuple[Flow, str, float]] = {}
+        self._flows_lock = threading.Lock()
 
     # ----- saved token -------------------------------------------------------------
 
@@ -130,6 +134,50 @@ class AuthManager:
         storage.write_json(self.token_path, json.loads(creds.to_json()))
         log.info("Saved Gmail token to %s", self.token_path)
 
+    def invalidate(self) -> None:
+        """Forget the cached credentials so the next check re-reads token.json."""
+        with self._lock:
+            self._creds = None
+
+    def disconnect(self) -> bool:
+        """Revoke the Gmail sign-in at Google and delete token.json. Blocking.
+
+        Returns True if Google confirmed the revocation (or there was nothing to revoke).
+        """
+        with self._lock:
+            token = None
+            if self._creds is not None:
+                token = self._creds.refresh_token or self._creds.token
+            if token is None:
+                saved = storage.read_json(self.token_path, {})
+                if isinstance(saved, dict):
+                    token = saved.get("refresh_token") or saved.get("token")
+            self._creds = None
+            revoked = token is None
+            if token:
+                try:
+                    resp = requests.post(REVOKE_URL, params={"token": token}, timeout=15)
+                    # 400 means the token was already invalid, which is as good as revoked.
+                    revoked = resp.status_code in (200, 400)
+                except requests.RequestException as e:
+                    log.warning("Couldn't revoke the Gmail token at Google: %s", e)
+            try:
+                os.remove(self.token_path)
+            except FileNotFoundError:
+                pass
+        with self._flows_lock:
+            self._flows.clear()
+        log.info("Gmail disconnected (revoked at Google: %s)", revoked)
+        return revoked
+
+    def remove_client_secret(self) -> None:
+        try:
+            os.remove(self.client_secret_path)
+        except FileNotFoundError:
+            pass
+        with self._flows_lock:
+            self._flows.clear()
+
     # ----- /connect flow -----------------------------------------------------------
 
     def has_client_secret(self) -> bool:
@@ -149,8 +197,9 @@ class AuthManager:
             raise AuthFlowError("That file isn't valid JSON. Upload the `client_secret.json` downloaded from Google Cloud.")
         client_id = validate_client_config(client_config)
         storage.write_json(self.client_secret_path, {"installed": client_config["installed"]})
-        self._flows.clear()  # links made with the old client would no longer work
-        log.info("Saved new client_secret.json (client %s)", client_id)
+        with self._flows_lock:
+            self._flows.clear()  # links made with the old client would no longer work
+        log.info("Saved new client_secret.json")
         return client_id
 
     def start_flow(self, user_id: int) -> str:
@@ -172,16 +221,18 @@ class AuthManager:
 
         flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=REDIRECT_URI)
         url, state = flow.authorization_url(access_type="offline", prompt="consent")
-        self._prune_flows()
-        self._flows[user_id] = (flow, state, self._clock())
+        with self._flows_lock:
+            self._prune_flows()
+            self._flows[user_id] = (flow, state, self._clock())
         return url
 
     def finish_flow(self, user_id: int, pasted: str) -> Credentials:
         """Exchange the pasted redirect URL for a token and save it. Blocking."""
-        entry = self._flows.get(user_id)
-        if entry is None or self._clock() - entry[2] > FLOW_TTL:
-            self._flows.pop(user_id, None)
-            raise AuthFlowError("This sign-in link has expired. Run `/connect` again.")
+        with self._flows_lock:
+            entry = self._flows.get(user_id)
+            if entry is None or self._clock() - entry[2] > FLOW_TTL:
+                self._flows.pop(user_id, None)
+                raise AuthFlowError("This sign-in link has expired. Run `/connect` again.")
         flow, expected_state, _ = entry
 
         code, state, error = parse_pasted_response(pasted)
@@ -190,7 +241,7 @@ class AuthManager:
         if not code:
             raise AuthFlowError(
                 "Couldn't find a code in what you pasted. Copy the whole address from the browser bar; "
-                "it starts with `http://localhost:1/?`."
+                f"it starts with `{REDIRECT_URI}?`."
             )
         if state and state != expected_state:
             raise AuthFlowError(
@@ -217,10 +268,18 @@ class AuthManager:
         with self._lock:
             self._save(creds)
             self._creds = creds
-        self._flows.pop(user_id, None)
+        with self._flows_lock:
+            self._flows.pop(user_id, None)
         return creds
 
+    def has_flow(self, user_id: int) -> bool:
+        """True if ``user_id`` has a /connect sign-in that hasn't expired."""
+        with self._flows_lock:
+            entry = self._flows.get(user_id)
+            return entry is not None and self._clock() - entry[2] <= FLOW_TTL
+
     def _prune_flows(self) -> None:
+        """Drop expired sign-ins. Call with ``_flows_lock`` held."""
         now = self._clock()
         for uid in [u for u, (_, _, t) in self._flows.items() if now - t > FLOW_TTL]:
             del self._flows[uid]

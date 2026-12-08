@@ -3,7 +3,7 @@ services:
     image: ghcr.io/rockerkemm/gmailtodiscord:latest
     container_name: gmail-to-discord
     restart: unless-stopped
-    # Bot token, channel and owner IDs (copy .env.example to .env and fill it in)
+    # Bot token and channel ID (copy .env.example to .env and fill it in)
     env_file: .env
     volumes:
       # client_secret.json, token.json and the bot's state all live here

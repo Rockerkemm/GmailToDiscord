@@ -7,6 +7,7 @@ therefore can't make the bot lose its place, unlike the old "find the last messa
 import asyncio
 import json
 import logging
+import os
 import socket
 import time
 from email.utils import getaddresses
@@ -14,7 +15,7 @@ from typing import Any, Awaitable, Callable
 
 import discord
 import httplib2
-from google.auth.exceptions import TransportError
+from google.auth.exceptions import RefreshError, TransportError
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -104,7 +105,7 @@ def build_email_embed(item: dict) -> discord.Embed:
     )
 
 
-def build_backlog_embed(items: list[dict]) -> discord.Embed:
+def build_backlog_embed(items: list[dict], reason: str = "while the bot couldn't post") -> discord.Embed:
     """One embed summarising many waiting emails, oldest first."""
     lines = []
     for item in items[:BACKLOG_LINES]:
@@ -117,7 +118,7 @@ def build_backlog_embed(items: list[dict]) -> discord.Embed:
     if len(items) > BACKLOG_LINES:
         lines.append(f"…and {len(items) - BACKLOG_LINES} more")
     return discord.Embed(
-        title=f"📥 {len(items)} emails arrived while the bot couldn't post",
+        title=f"📥 {len(items)} emails arrived {reason}",
         description="\n".join(lines),
         color=STYLES["incoming"]["color"],
     )
@@ -147,6 +148,11 @@ def error_reason(error: HttpError) -> str:
 
 def is_auth_error(error: Exception) -> bool:
     """Errors only fixed by signing in again: a rejected token, or one missing Gmail access."""
+    if isinstance(error, AuthRequired):
+        return True
+    if isinstance(error, RefreshError):
+        # Raised from inside a Gmail call when the sign-in was revoked while the bot was running.
+        return not getattr(error, "retryable", False)
     if not isinstance(error, HttpError):
         return False
     status = http_status(error)
@@ -249,6 +255,16 @@ class PendingQueue:
     def save(self) -> None:
         storage.write_json(self._path, self.items)
 
+    def clear(self, delete_file: bool = False) -> None:
+        self.items = []
+        if delete_file:
+            try:
+                os.remove(self._path)
+            except FileNotFoundError:
+                pass
+        else:
+            self.save()
+
 
 # ----- the watcher -----------------------------------------------------------------
 
@@ -277,6 +293,8 @@ class GmailWatcher:
         self._creds = None
         self._service = None
         self._failures = 0
+        self._resumed = False  # the next backlog summary is "while paused"
+        self.last_success: float | None = None
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
 
@@ -298,13 +316,22 @@ class GmailWatcher:
         self._wake.clear()
         async with self._lock:
             delay: float = self._interval
+            if self.state.get("disconnected"):
+                # Deliberately signed out with /disconnect or /reset: wait quietly for /connect.
+                await self._alerts.flush()
+                return AUTH_RECHECK
             try:
                 await self.poll_once()
             except Exception as e:
-                if isinstance(e, AuthRequired) or is_auth_error(e):
-                    reason = str(e) if isinstance(e, AuthRequired) else (
-                        f"Gmail refused access (HTTP {http_status(e)}, {error_reason(e) or 'unauthorised'})."
-                    )
+                if is_auth_error(e):
+                    self._auth.invalidate()
+                    self._creds = self._service = None
+                    if isinstance(e, AuthRequired):
+                        reason = str(e)
+                    elif isinstance(e, RefreshError):
+                        reason = f"Google rejected the saved Gmail sign-in ({e}). It was probably revoked."
+                    else:
+                        reason = f"Gmail refused access (HTTP {http_status(e)}, {error_reason(e) or 'unauthorised'})."
                     self._alerts.report(
                         "auth",
                         "Gmail needs authorising",
@@ -321,13 +348,19 @@ class GmailWatcher:
                     delay = min(self._interval * 2**self._failures, MAX_BACKOFF)
             else:
                 self._failures = 0
+                self.last_success = time.time()
                 for key in sorted(self._alerts.open_keys):
                     if is_poll_key(key):
                         self._alerts.resolve(key)
 
-            await self.flush_pending()
+            if not self.is_paused:
+                await self.flush_pending()
             await self._alerts.flush()
             return delay
+
+    @property
+    def is_paused(self) -> bool:
+        return bool(self.state.get("paused"))
 
     async def poll_once(self) -> None:
         creds = await asyncio.to_thread(self._auth.get_credentials)
@@ -412,13 +445,15 @@ class GmailWatcher:
             self._remember_sent([item["id"]])
             self.pending.save()
             log.info("Posted %s email: %s", item["kind"], truncate(item["subject"], 60))
+        self._resumed = False
         self._alerts.resolve("discord")
 
     async def _post_backlog(self) -> bool:
         """Post every waiting email as one summary. True if the queue was handled (sent or Discord down)."""
         items = list(self.pending.items)
         try:
-            await self._post_embed(build_backlog_embed(items))
+            reason = "while notifications were paused" if self._resumed else "while the bot couldn't post"
+            await self._post_embed(build_backlog_embed(items, reason))
         except discord.HTTPException as e:
             if e.status in (400, 413):
                 log.warning("Discord rejected the backlog summary (%s); posting emails one by one", e)
@@ -433,6 +468,7 @@ class GmailWatcher:
         self._remember_sent([i["id"] for i in items])
         self.pending.save()
         log.info("Posted a summary of %d waiting emails", len(items))
+        self._resumed = False
         self._alerts.resolve("discord")
         return True
 
@@ -456,10 +492,16 @@ class GmailWatcher:
             self._creds, self._service = creds, service
             email = profile.get("emailAddress", "unknown")
             previous = self.state.get("email")
+            self.state.pop("disconnected", None)
             if email != previous:
                 # A different account (or the first one): start from its current position.
-                self.state = {}
+                paused = self.state.get("paused")
+                self.state = {"paused": paused} if paused else {}
+                if previous:
+                    self.pending.clear()  # the old account's unsent emails
                 self._save_state(history_id=str(profile["historyId"]), email=email)
+            else:
+                self._save_state()
             self._alerts.resolve("auth", quiet=True)
 
             if not previous:
@@ -473,6 +515,88 @@ class GmailWatcher:
             await self._alerts.notice(title, text)
         self.wake()
         return email
+
+    # ----- commands -----------------------------------------------------------------
+
+    def status(self) -> dict:
+        state = self.state
+        if state.get("disconnected"):
+            mode = "disconnected"
+        elif self._alerts.is_open("auth"):
+            mode = "needs_auth"
+        elif state.get("paused"):
+            mode = "paused"
+        else:
+            mode = "running"
+        return {
+            "email": state.get("email"),
+            "mode": mode,
+            "paused": state.get("paused"),
+            "last_success": self.last_success,
+            "interval": self._interval,
+            "waiting": len(self.pending.items),
+            "client_secret": self._auth.has_client_secret(),
+            "problems": self._alerts.open_titles(),
+        }
+
+    async def pause(self, actor: str) -> bool:
+        """Hold notifications. Returns False if already paused."""
+        async with self._lock:
+            if self.is_paused:
+                return False
+            self._save_state(paused={"by": actor, "since": int(time.time())})
+            await self._alerts.notice("⏸️ Notifications paused", f"Paused by {actor}. New emails are held until /resume.")
+            return True
+
+    async def resume(self, actor: str) -> int | None:
+        """Post held notifications again. Returns how many are waiting, or None if not paused."""
+        async with self._lock:
+            if not self.is_paused:
+                return None
+            self.state.pop("paused", None)
+            self._save_state()
+            waiting = len(self.pending.items)
+            self._resumed = waiting > 0
+            text = f"Resumed by {actor}."
+            if waiting:
+                text += f" Posting {waiting} held email{'s' if waiting != 1 else ''}."
+            await self._alerts.notice("▶️ Notifications resumed", text)
+        self.wake()
+        return waiting
+
+    async def disconnect(self, actor: str) -> bool:
+        """Sign out of Gmail. Returns whether Google confirmed the revocation."""
+        async with self._lock:
+            revoked = await self._disconnect_locked()
+            await self._alerts.notice("🔌 Gmail disconnected", f"Disconnected by {actor}. Run /connect to sign in again.")
+            return revoked
+
+    async def reset(self, actor: str) -> bool:
+        """Sign out and delete everything the bot has saved. Returns whether revocation was confirmed."""
+        async with self._lock:
+            revoked = await self._disconnect_locked()
+            await asyncio.to_thread(self._auth.remove_client_secret)
+            self.state = {"disconnected": True}
+            self._save_state()
+            self.pending.clear(delete_file=True)
+            self._alerts.clear()
+            self._resumed = False
+            await self._alerts.notice(
+                "♻️ Bot reset",
+                f"Reset by {actor}. Run /connect with a client_secret.json attached to set it up again.",
+            )
+            return revoked
+
+    async def _disconnect_locked(self) -> bool:
+        revoked = await asyncio.to_thread(self._auth.disconnect)
+        self._creds = self._service = None
+        self.last_success = None
+        paused = self.state.get("paused")
+        self.state = {"disconnected": True, **({"paused": paused} if paused else {})}
+        self._save_state()
+        self.pending.clear()
+        self._alerts.resolve("auth", quiet=True)
+        return revoked
 
     def _remember_sent(self, message_ids: list[str]) -> None:
         recent = self.state.get("recent_ids", []) + list(message_ids)

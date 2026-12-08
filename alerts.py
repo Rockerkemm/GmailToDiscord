@@ -12,6 +12,7 @@ messages instead of hundreds.
 """
 
 import logging
+import os
 import time
 from typing import Awaitable, Callable
 
@@ -95,6 +96,18 @@ class Alerter:
 
     def is_open(self, key: str) -> bool:
         return key in self._incidents
+
+    def open_titles(self) -> list[str]:
+        return [inc["title"] for inc in self._incidents.values()]
+
+    def clear(self) -> None:
+        """Forget every open and recovered problem and delete the file (used by /reset)."""
+        self._incidents = {}
+        self._resolved = []
+        try:
+            os.remove(self._path)
+        except FileNotFoundError:
+            pass
 
     # ----- recording (no posting) --------------------------------------------------
 

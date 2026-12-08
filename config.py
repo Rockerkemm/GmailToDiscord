@@ -37,6 +37,10 @@ class Config:
     def alerts_path(self) -> str:
         return os.path.join(self.data_dir, "alerts.json")
 
+    @property
+    def commands_path(self) -> str:
+        return os.path.join(self.data_dir, "commands.json")
+
 
 def _int(env: Mapping[str, str], name: str, errors: list, default: int | None = None) -> int:
     raw = env.get(name, "").strip()
